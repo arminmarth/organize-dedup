@@ -5,28 +5,54 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.9.2] — 2026-11-30
+## [1.0.0] — 2026-11-30
 
-### Summary
+First production release. Includes the 0.9.2 bug fixes (never published separately) plus the follow-ups
+from the full code review (#62-#70).
 
-Bug-fix release from a full code review: symlinked inputs, filenames with backslashes or newlines, and output
-directories containing glob characters. No new options; no change to output layout or exit codes.
+### Added
+
+- **`--strict`**: exit status 2 when any file failed; default exit status is unchanged (#65). Exit statuses are
+  documented in `--help` and the README.
+- **Cross-filesystem preflight**: input and output device ids are compared up front; if they differ the run
+  switches to copy mode with ONE loud warning instead of a warning per file (#67).
+- **`SIGHUP` handling**: a dropped SSH session now flushes the checkpoint and exits 129 (#68).
+- **CI**: ShellCheck job (must be clean), Ubuntu latest + 22.04 test matrix, macOS smoke test (#70).
+- **Docs**: README rewritten (usage, exit status, category table generated from the code, behaviour notes,
+  hardlink semantics, troubleshooting, install with checksum); CONTRIBUTING updated (#69, #70).
+- 20 regression tests (suite: 110 tests).
 
 ### Fixed
 
 - **Symlinked input files** were hardlinked as symlinks (a relative link became a broken symlink in the output and
   the real file was then skipped as a duplicate), classified as `unknown/.bin` because `file` does not follow links,
   and bucketed/empty-checked using the link's own mtime/size. All type, size, mtime, link and copy operations now
-  dereference (`file -L`, `stat -L`, `ln -L`, `cp -pL`), matching the documented "follows symlinks".
+  dereference (`file -L`, `stat -L`, `ln -L`, `cp -pL`) (#62).
 - **Filenames containing a backslash or newline** produced an output name `\<HASH>.ext` and defeated dedup:
-  `sha256sum`/`shasum` prefix their output line with `\` for such names. The prefix is now stripped.
+  `sha256sum`/`shasum` prefix their output line with `\` for such names. The prefix is now stripped (#63).
 - **Output directories containing glob characters** (`[`, `*`, `?`, `\`) were not excluded from the scan when
-  nested inside the input (outputs were re-processed on every run), and the same-directory duplicate check
-  (`compgen -G`) failed to match. Paths are now glob-escaped before being used as patterns.
+  nested inside the input, and the same-directory duplicate check (`compgen -G`) failed to match. Paths are now
+  glob-escaped before being used as patterns (#64).
+- `--resume` checkpoint no longer hashes its own bookkeeping files in the output pre-scan (#68).
+- bash 3.x (macOS system bash) now gets the friendly "bash 4 required" message instead of `declare` errors (#69).
+- Test `issue #15` (unreadable file) is skipped when run as root instead of failing (#70).
 
-### Tests
+### Changed
 
-- 10 new regression tests (symlink x4, hash x3, glob chars x3); suite is now 98 tests.
+- **Summary counters:** `linked` now counts real hardlinks only; copies are reported under `copied`
+  (previously a copy was counted in both) (#67).
+- **Checkpoint is append-only** instead of being rewritten in full every 10,000 files (#68).
+- **Performance** (#66, measured on Debian trixie, file 5.46): plain files 17.4 -> 14.3 ms/file (8 -> 4 process
+  spawns per file: one `stat` instead of two, no `date` forks on bash >= 4.2, cached `mkdir`); photos with EXIF
+  234 -> 84 ms/file (20 -> 5 spawns: one `exiftool` call instead of three). The remaining time is mostly `file`
+  and `sha256sum`; batching them is future work.
+- Removed unreachable `case` patterns (duplicate `message/rfc822`, upper-case MIME strings after lower-casing)
+  and an unused variable; ShellCheck is now clean at `-S warning` (#69).
+
+### Compatibility notes
+
+- Output layout, file naming and dedup keys are unchanged; existing output folders keep working.
+- Scripts that parse the summary line should note the `linked`/`copied` change above.
 
 ## [0.9.1] — 2026-06-26
 
