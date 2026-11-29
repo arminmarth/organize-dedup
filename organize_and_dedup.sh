@@ -2,7 +2,13 @@
 
 set -uo pipefail
 
-VERSION="0.9.1"
+# Bash 4+ is needed for associative arrays; check before any use of them.
+if [[ -z "${BASH_VERSINFO:-}" || "${BASH_VERSINFO[0]}" -lt 4 ]]; then
+    echo "Error: bash 4.0 or newer is required to run this script." >&2
+    exit 1
+fi
+
+VERSION="1.0.0"
 
 log() {
     printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
@@ -28,6 +34,11 @@ Options:
   -n, --dry-run     Preview actions without modifying the filesystem.
   -q, --quiet       Suppress per-file log output (summary only).
   --maxdepth N      Limit find recursion depth (default: unlimited).
+  --strict          Exit with status 2 if any file failed (unreadable, copy or
+                    hash failure). Default: exit 0 and report in the summary.
+
+Exit status: 0 success (or warnings without --strict), 1 usage/setup error,
+2 failures with --strict, 130/143/129 interrupted by INT/TERM/HUP.
 USAGE
 }
 
@@ -41,27 +52,46 @@ copied=0
 declare -A existing_hashes=()
 declare -A seen_hashes=()
 RESUME_CKPT_WRITES=0
+declare -A made_dirs=()
+COPY_WARNED=0
 
 CKPT_FILE=""
 CKPT_COUNTER=0
+ckpt_pending=()
 
-# Issue #43: flush seen_hashes to a checkpoint file for --resume
+# Issue #43/#68: append-only checkpoint. New hashes are queued by mark_seen()
+# and appended to the checkpoint file; the file is never rewritten, so the cost
+# of a flush is proportional to the NEW hashes, not the whole set.
+mark_seen() {
+    seen_hashes[$1]=1
+    if [[ "$RESUME_CKPT_WRITES" == "1" ]]; then
+        ckpt_pending+=("$1")
+    fi
+}
+
 flush_checkpoint() {
     if [[ -z "$CKPT_FILE" || "$RESUME_CKPT_WRITES" != "1" ]]; then
         return 0
     fi
-    {
-        printf '#CHECKPOINT\tv1\n'
-        for h in "${!seen_hashes[@]}"; do
-            printf '%s\n' "$h"
-        done
-    } > "${CKPT_FILE}.tmp" 2>/dev/null && mv -f -- "${CKPT_FILE}.tmp" "$CKPT_FILE" 2>/dev/null || true
+    if [[ ! -f "$CKPT_FILE" ]]; then
+        printf '#CHECKPOINT\tv1\n' > "$CKPT_FILE" 2>/dev/null || return 0
+    fi
+    if (( ${#ckpt_pending[@]} > 0 )); then
+        printf '%s\n' "${ckpt_pending[@]}" >> "$CKPT_FILE" 2>/dev/null || true
+        ckpt_pending=()
+    fi
 }
 
 cleanup_on_interrupt() {
     flush_checkpoint
     warn "Interrupted. Processed: $processed, linked: $linked, copied: $copied, skipped: $skipped, duplicates: $duplicates, warnings: $failed"
     exit 130
+}
+
+cleanup_on_hup() {
+    flush_checkpoint
+    warn "Hangup. Processed: $processed, linked: $linked, copied: $copied, skipped: $skipped, duplicates: $duplicates, warnings: $failed"
+    exit 129
 }
 
 cleanup_on_term() {
@@ -75,6 +105,7 @@ DRY_RUN=0
 QUIET=0
 RESUME=0
 LOW_MEMORY=0
+STRICT=0
 MAXDEPTH=""
 
 while [[ $# -gt 0 ]]; do
@@ -89,6 +120,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --low-memory)
             LOW_MEMORY=1
+            shift
+            ;;
+        --strict)
+            STRICT=1
             shift
             ;;
         -v|--version)
@@ -136,11 +171,6 @@ done
 
 if [[ $# -ne 2 ]]; then
     usage
-    exit 1
-fi
-
-if [[ -z "${BASH_VERSINFO:-}" || "${BASH_VERSINFO[0]}" -lt 4 ]]; then
-    echo "Error: bash 4.0 or newer is required to run this script." >&2
     exit 1
 fi
 
@@ -280,6 +310,7 @@ fi
 # Set traps AFTER counters are initialized (issue #31)
 trap cleanup_on_interrupt INT
 trap cleanup_on_term TERM
+trap cleanup_on_hup HUP
 
 # --- Functions ---
 
@@ -289,15 +320,26 @@ get_year_month_from_exif() {
         return 1
     fi
 
-    # Issue #38: explicitly try each tag in priority order
-    local exif_date
+    # Issue #66: ONE exiftool call for all three tags (was up to three). With -s
+    # exiftool prints "TagName : value" so the priority order below (issue #38) is
+    # applied by us, not by exiftool's output order.
+    local line tag val
+    local -A tags=()
+    while IFS= read -r line; do
+        tag="${line%%[[:space:]]*}"
+        val="${line#*:}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        [[ -n "$tag" ]] && tags[$tag]="$val"
+    done < <(exiftool -s -DateTimeOriginal -CreateDate -MediaCreateDate -d "%Y-%m" -- "$file" 2>/dev/null)
+
+    local exif_date year month
     for tag in DateTimeOriginal CreateDate MediaCreateDate; do
-        exif_date=$(exiftool -s -s -s -"$tag" -d "%Y-%m" -- "$file" 2>/dev/null | head -n 1 || true)
+        exif_date="${tags[$tag]:-}"
         if [[ "$exif_date" =~ ^[0-9]{4}-[0-9]{2}$ ]]; then
             # Issue #38: reject zero/garbage dates
-            local year="${exif_date:0:4}"
-            local month="${exif_date:5:2}"
-            if [[ "$year" -ge 1970 && "$year" -le 2100 && "10#$month" -ge 1 && "10#$month" -le 12 ]]; then
+            year="${exif_date:0:4}"
+            month="${exif_date:5:2}"
+            if (( 10#$year >= 1970 && 10#$year <= 2100 && 10#$month >= 1 && 10#$month <= 12 )); then
                 printf '%s' "$exif_date"
                 return 0
             fi
@@ -318,28 +360,61 @@ detect_stat_variant() {
 }
 detect_stat_variant
 
-get_year_month_from_stat() {
-    local file="$1"
-    local timestamp
-
+# Issue #67: the hardlink probe only tests the OUTPUT filesystem. If the input
+# lives on a different filesystem (device id differs) every ln() would fail, so
+# switch to copy mode up front and say so once instead of failing per file.
+check_same_filesystem() {
+    local in_dev out_dev
     if [[ "$STAT_IS_GNU" == "1" ]]; then
-        # GNU stat: %Y = mtime epoch
-        timestamp=$("$STAT_CMD" -c "%Y" -- "$file" 2>/dev/null || true)
+        in_dev=$("$STAT_CMD" -L -c %d -- "$INPUT_DIR" 2>/dev/null || true)
+        out_dev=$("$STAT_CMD" -L -c %d -- "$OUTPUT_DIR" 2>/dev/null || true)
     else
-        # BSD stat: -f %m = mtime epoch
-        timestamp=$("$STAT_CMD" -f "%m" -- "$file" 2>/dev/null || true)
+        in_dev=$("$STAT_CMD" -L -f %d -- "$INPUT_DIR" 2>/dev/null || true)
+        out_dev=$("$STAT_CMD" -L -f %d -- "$OUTPUT_DIR" 2>/dev/null || true)
     fi
+    if [[ -n "$in_dev" && -n "$out_dev" && "$in_dev" != "$out_dev" ]]; then
+        warn "input and output are on different filesystems (device $in_dev vs $out_dev) — hardlinks are impossible, files will be COPIED."
+        return 1
+    fi
+    return 0
+}
+if [[ "$DRY_RUN" -eq 0 && "$HARDLINK_OK" -eq 1 ]]; then
+    check_same_filesystem || HARDLINK_OK=0
+fi
 
-    if [[ -z "$timestamp" || "$timestamp" == "0" || "$timestamp" == "-1" ]]; then
-        "$DATE_CMD" "+%Y-%m"
-        return
-    fi
+# Issue #66: format an epoch as YYYY-MM without spawning `date` (bash >= 4.2
+# printf %(...)T); falls back to date for bash 4.0/4.1. Result in $REPLY.
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
+    year_month_from_epoch() {
+        local ts="$1"
+        if [[ -z "$ts" || "$ts" == "0" || "$ts" == "-1" ]]; then
+            printf -v REPLY '%(%Y-%m)T' -1
+        else
+            printf -v REPLY '%(%Y-%m)T' "$ts"
+        fi
+    }
+else
+    year_month_from_epoch() {
+        local ts="$1"
+        if [[ -z "$ts" || "$ts" == "0" || "$ts" == "-1" ]]; then
+            REPLY=$("$DATE_CMD" "+%Y-%m")
+        elif REPLY=$("$DATE_CMD" -d "@$ts" "+%Y-%m" 2>/dev/null); then
+            :
+        else
+            REPLY=$("$DATE_CMD" -r "$ts" "+%Y-%m")
+        fi
+    }
+fi
 
-    if "$DATE_CMD" -d "@$timestamp" "+%Y-%m" >/dev/null 2>&1; then
-        "$DATE_CMD" -d "@$timestamp" "+%Y-%m"
-    else
-        "$DATE_CMD" -r "$timestamp" "+%Y-%m"
-    fi
+# Escape glob metacharacters so a literal path can be used inside a pattern
+# (find -path, compgen -G).
+glob_escape() {
+    local p="$1"
+    p="${p//\\/\\\\}"
+    p="${p//\*/\\*}"
+    p="${p//\?/\\?}"
+    p="${p//\[/\\[}"
+    printf '%s' "$p"
 }
 
 hash_file() {
@@ -350,6 +425,9 @@ hash_file() {
     else
         output=$(shasum -a 256 -- "$file" 2>/dev/null || true)
     fi
+    # sha256sum/shasum prefix the line with a backslash when the file NAME
+    # contains a backslash or newline; that is not part of the digest.
+    output="${output#\\}"
     printf '%s' "${output%% *}"
 }
 
@@ -375,11 +453,10 @@ normalize_extension() {
 get_extension_and_category() {
     local file="$1"
     local mime
-    local desc
 
     # Issue #17: single call, capture both mime and desc
     local file_output
-    file_output=$(file --mime-type -b -- "$file" 2>/dev/null || true)
+    file_output=$(file -L --mime-type -b -- "$file" 2>/dev/null || true)
     mime="${file_output,,}"  # Issue #45: lowercase
 
     if [[ -z "$mime" ]]; then
@@ -446,7 +523,7 @@ get_extension_and_category() {
         video/x-red-r3d) echo "r3d videos"; return 0 ;;
         video/x-ms-wtv) echo "wtv videos"; return 0 ;;
         application/vnd.rn-realmedia) echo "rm videos"; return 0 ;;
-        video/MP2T|video/mp2t) echo "ts videos"; return 0 ;;
+        video/mp2t) echo "ts videos"; return 0 ;;
         video/x-ms-wmv) echo "wmv videos"; return 0 ;;
         application/x-shockwave-flash) echo "swf videos"; return 0 ;;
         application/mxf) echo "mxf videos"; return 0 ;;
@@ -462,7 +539,7 @@ get_extension_and_category() {
         audio/x-monkeys-audio|audio/x-ape) echo "ape audio"; return 0 ;;
         audio/audible) echo "aa audio"; return 0 ;;
         audio/midi) echo "mid audio"; return 0 ;;
-        audio/AMR|audio/amr) echo "amr audio"; return 0 ;;
+        audio/amr) echo "amr audio"; return 0 ;;
         audio/x-ms-wma) echo "wma audio"; return 0 ;;
         audio/vnd.dolby.dd-raw) echo "ac3 audio"; return 0 ;;
         audio/x-mpegurl) echo "m3u playlists"; return 0 ;;
@@ -491,7 +568,7 @@ get_extension_and_category() {
         # Codex review: don't default all OLE containers to .doc — disambiguate
         application/x-ole-storage|application/vnd.ms-office)
             local ole_desc
-            ole_desc=$(file -b -- "$file" 2>/dev/null || true)
+            ole_desc=$(file -L -b -- "$file" 2>/dev/null || true)
             case "$ole_desc" in
                 *MSI*Installer*) echo "msi archives"; return 0 ;;
                 *Outlook*) echo "msg email"; return 0 ;;
@@ -502,7 +579,6 @@ get_extension_and_category() {
             esac ;;
         application/vnd.ms-outlook) echo "msg email"; return 0 ;;
         application/mbox) echo "mbox email"; return 0 ;;
-        message/rfc822) echo "eml email"; return 0 ;;
         application/vnd.visio.drawing.main+xml|application/vnd.ms-visio.drawing.main+xml) echo "vsdx documents"; return 0 ;;
         application/vnd.sketchup.skp) echo "skp documents"; return 0 ;;
         application/x-indesign) echo "indd documents"; return 0 ;;
@@ -587,7 +663,7 @@ get_extension_and_category() {
             # Check if this is actually a tar.gz by decompressing and checking
             # file -b only shows "gzip compressed data" — need -z to look inside
             local desc
-            desc=$(file -bz -- "$file" 2>/dev/null || true)
+            desc=$(file -Lbz -- "$file" 2>/dev/null || true)
             if [[ "$desc" == *"tar archive"* ]]; then
                 echo "tar.gz archives"
             else
@@ -658,7 +734,7 @@ get_extension_and_category() {
             # file --mime-type reports octet-stream for many identifiable files
             # (minified JS, Python scripts, ELF objects, DOS COM, BIOS ROMs, etc.)
             local desc
-            desc=$(file -b -- "$file" 2>/dev/null || true)
+            desc=$(file -L -b -- "$file" 2>/dev/null || true)
             case "$desc" in
                 *JavaScript*) echo "js code"; return 0 ;;
                 *Python*script*) echo "py code"; return 0 ;;
@@ -729,26 +805,30 @@ process_file() {
     category=${ext_category##* }
     extension=$(normalize_extension "$extension")
 
+    # Issue #66: one stat call for size + mtime (follows symlinks, see -L).
+    local stat_out file_size file_mtime
+    if [[ "$STAT_IS_GNU" == "1" ]]; then
+        stat_out=$("$STAT_CMD" -L -c '%s %Y' -- "$file" 2>/dev/null || true)
+    else
+        stat_out=$("$STAT_CMD" -L -f '%z %m' -- "$file" 2>/dev/null || true)
+    fi
+    file_size="${stat_out%% *}"
+    file_mtime="${stat_out#* }"
+
     # Issue #18: only media files carry EXIF — skip the exiftool spawn for
     # everything else (text, code, archives, unknown) to save a ~75ms fork
     # per file on large runs.
-    if [[ "$category" == "images" || "$category" == "videos" ]]; then
-        if ! year_month=$(get_year_month_from_exif "$file"); then
-            year_month=$(get_year_month_from_stat "$file")
-        fi
+    if [[ "$category" == "images" || "$category" == "videos" ]] \
+        && year_month=$(get_year_month_from_exif "$file"); then
+        :
     else
-        year_month=$(get_year_month_from_stat "$file")
+        year_month_from_epoch "$file_mtime"
+        year_month="$REPLY"
     fi
 
     # Issue #35: empty files all hash to the same SHA-256, so they collapse
     # to a single output entry and lose their names (.gitkeep etc). Skip
     # them and count them as skipped instead of deduplicating.
-    local file_size
-    if [[ "$STAT_IS_GNU" == "1" ]]; then
-        file_size=$("$STAT_CMD" -c %s -- "$file" 2>/dev/null || true)
-    else
-        file_size=$("$STAT_CMD" -f %z -- "$file" 2>/dev/null || true)
-    fi
     if [[ "$file_size" == "0" ]]; then
         ((++skipped))
         if [[ "$QUIET" -eq 0 ]]; then
@@ -780,7 +860,7 @@ process_file() {
             log "Duplicate detected (already in output): $file"
         fi
         # Issue #51: store the hash key only, not a stale path that may be deleted mid-run
-        seen_hashes[$hash]=1
+        mark_seen "$hash"
         return 0
     fi
 
@@ -792,14 +872,17 @@ process_file() {
         if [[ "$QUIET" -eq 0 ]]; then
             log "[DRY RUN] Would link to: $target_file"
         fi
-        seen_hashes[$hash]=1
+        mark_seen "$hash"
         return 0
     fi
 
-    if ! mkdir -p -- "$target_dir"; then
-        ((++failed))
-        warn "failed to create directory '$target_dir'."
-        return 0
+    if [[ -z "${made_dirs[$target_dir]:-}" ]]; then
+        if ! mkdir -p -- "$target_dir"; then
+            ((++failed))
+            warn "failed to create directory '$target_dir'."
+            return 0
+        fi
+        made_dirs[$target_dir]=1
     fi
 
     target_file="$target_dir/$hash.$extension"
@@ -809,25 +892,25 @@ process_file() {
         if [[ "$QUIET" -eq 0 ]]; then
             log "Duplicate detected (already exists): $target_file"
         fi
-        seen_hashes[$hash]=1
+        mark_seen "$hash"
         return 0
     fi
 
-    if compgen -G "$target_dir/$hash.*" >/dev/null; then
+    if compgen -G "$(glob_escape "$target_dir")/$hash.*" >/dev/null; then
         ((++duplicates))
         if [[ "$QUIET" -eq 0 ]]; then
             log "Duplicate detected (same hash in directory): $file"
         fi
-        seen_hashes[$hash]=1
+        mark_seen "$hash"
         return 0
     fi
 
     action="Linked"
     if [[ "$HARDLINK_OK" -eq 1 ]]; then
-        if ! ln -- "$file" "$target_file"; then
+        if ! ln -L -- "$file" "$target_file"; then
             # Issue #25: warn loudly when falling back to copy
             warn "WARNING: hardlink failed for '$file' -> '$target_file', falling back to copy. File was COPIED, not hardlinked."
-            if ! cp -p -- "$file" "$target_file"; then
+            if ! cp -pL -- "$file" "$target_file"; then
                 ((++failed))
                 warn "failed to copy '$file' -> '$target_file'."
                 return 0
@@ -836,9 +919,13 @@ process_file() {
             action="Copied"
         fi
     else
-        # Issue #25: when hardlinks not supported, copy with explicit loud warning
-        warn "WARNING: hardlinks not supported on output filesystem — copying '$file' -> '$target_file'. File was COPIED, not hardlinked."
-        if ! cp -p -- "$file" "$target_file"; then
+        # Issue #25/#67: when hardlinks are not possible the run is in copy mode; warn
+        # loudly ONCE (per-file lines would drown a million-file run).
+        if [[ "$COPY_WARNED" -eq 0 ]]; then
+            warn "WARNING: hardlinks not possible between input and output — files are COPIED, not hardlinked (this warning is shown once; see 'copied:' in the summary)."
+            COPY_WARNED=1
+        fi
+        if ! cp -pL -- "$file" "$target_file"; then
             ((++failed))
             warn "failed to copy '$file' -> '$target_file'."
             return 0
@@ -847,8 +934,11 @@ process_file() {
         action="Copied"
     fi
 
-    ((++linked))
-    seen_hashes[$hash]=1
+    # Issue #67: 'linked' counts real hardlinks only; copies are in 'copied'.
+    if [[ "$action" == "Linked" ]]; then
+        ((++linked))
+    fi
+    mark_seen "$hash"
     if [[ "$QUIET" -eq 0 ]]; then
         log "$action to: $target_file"
     fi
@@ -882,7 +972,7 @@ if [[ "$PRESCAN_NEEDED" -eq 1 && -d "$OUTPUT_DIR" ]]; then
                 fi
             fi
         fi
-    done < <(find -L -- "$OUTPUT_DIR" -type f -print0)
+    done < <(find -L -- "$OUTPUT_DIR" -type f -not -name '.organize-checkpoint*' -not -name '.hardlink_probe*' -print0)
 fi
 
 # --- Build find command ---
@@ -897,7 +987,7 @@ find_cmd+=( -type f )
 
 # Issue #47: compare canonical paths for output exclusion
 if [[ "$OUTPUT_DIR_REAL" == "$INPUT_DIR" || "$OUTPUT_DIR_REAL" == "$INPUT_DIR"/* ]]; then
-    find_cmd+=( -not -path "$OUTPUT_DIR_REAL/*" )
+    find_cmd+=( -not -path "$(glob_escape "$OUTPUT_DIR_REAL")/*" )
 fi
 
 # --- Main loop ---
@@ -918,3 +1008,9 @@ if [[ "$RESUME_CKPT_WRITES" -eq 1 && -f "$CKPT_FILE" ]]; then
 fi
 
 log "Completed. Processed: $processed, linked: $linked, copied: $copied, skipped: $skipped, duplicates: $duplicates, warnings: $failed"
+
+if [[ "$STRICT" -eq 1 && "$failed" -gt 0 ]]; then
+    warn "--strict: $failed file(s) failed; exiting with status 2."
+    exit 2
+fi
+exit 0

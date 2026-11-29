@@ -35,7 +35,7 @@ bats tests/
 
 ### Test structure
 
-- `tests/organize_and_dedup.bats` — main test suite (68 tests)
+- `tests/organize_and_dedup.bats` — main test suite (110 tests)
 - `tests/generate_test_data.py` — generates realistic test files with valid MIME headers
 - `tests/test_helper.bash` — shared helper functions
 
@@ -44,8 +44,12 @@ bats tests/
 1. Add a `@test "description" { ... }` block to `tests/organize_and_dedup.bats`
 2. Use `setup` and `teardown` for temp directories (already defined)
 3. For new file types, add a generator function to `generate_test_data.py`
-4. Tests that document known bugs should assert the current (buggy) behaviour
-   and include a comment explaining the issue number
+4. Every bug fix needs a regression test that FAILS on the old code (revert your
+   fix, run the test, confirm it fails, restore the fix)
+5. Tests must pass as a normal user. Anything that depends on file permissions
+   must `skip` when `id -u` is 0 (root ignores permission bits)
+6. Prefer scenarios that also work as root, e.g. block a directory with a regular
+   file instead of `chmod 000`
 
 ### Test data generator
 
@@ -63,12 +67,25 @@ Unicode filenames, empty files, tar.gz edge cases, and more.
 
 ## CI
 
-GitHub Actions runs the bats test suite on every push and PR. The workflow is
-defined in `.github/workflows/ci.yml`.
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and PR:
+
+- **ShellCheck** at `-S warning` (must be clean)
+- **Tests** on Ubuntu latest and Ubuntu 22.04 (different `file`/libmagic versions)
+- **macOS smoke test** (modern bash + GNU coreutils: run, dedup, idempotence, `--strict`)
+
+Run the same checks locally before opening a PR:
+
+```bash
+shellcheck -S warning organize_and_dedup.sh
+bats tests/
+```
 
 ## Code style
 
-- Bash 4.0+ compatible (use associative arrays, `${var,,}` etc.)
+- Bash 4.0+ compatible (use associative arrays, `${var,,}` etc.); the bash-version check must stay above the first `declare -A`
+- Always dereference symlinks consistently (`file -L`, `stat -L`, `ln -L`, `cp -pL`)
+- Never use a path as a glob pattern without `glob_escape` (`find -path`, `compgen -G`)
+- Never trust `sha256sum` output for names: strip the leading backslash it adds for `\\` or newline names
 - No external dependencies beyond coreutils + optional exiftool
 - Use `set -uo pipefail`
 - Quote all variable expansions: `"$var"` not `$var`

@@ -526,6 +526,8 @@ make_jpeg('$INPUT/test.jpg')
 }
 
 @test "issue #15: skipped counter increments for unreadable files" {
+    # root can read mode-000 files, so the scenario cannot be created as root
+    [ "$(id -u)" -ne 0 ] || skip "running as root: chmod 000 does not make a file unreadable"
     mkdir -p "$INPUT"
     echo "test" > "$INPUT/file.txt"
     # Create an unreadable file
@@ -936,10 +938,10 @@ make_jpeg('$INPUT/a/b/deeper.jpg')
     [[ "$output" == *"Processed: 2"* ]]
 }
 
-@test "version is now 0.9.1" {
+@test "version is 1.0.0" {
     run "$SCRIPT" --version
     [ "$status" -eq 0 ]
-    [[ "$output" == *"0.9.1"* ]]
+    [[ "$output" == *"1.0.0"* ]]
 }
 
 @test "unknown option exits with error" {
@@ -1270,4 +1272,296 @@ with open('$INPUT/test.o', 'wb') as f:
     mime=$(file --mime-type -b "$INPUT/photo.dat" 2>/dev/null)
     echo "MIME: $mime" >&3
     [ "$(find "$OUTPUT/images" -type f -name '*.psd' 2>/dev/null | wc -l)" -ge 1 ]
+}
+
+
+# --- v0.9.2 regressions: symlinked inputs, odd filenames, glob characters in paths ---
+
+# Symlinked input files must be stored as regular files with the TARGET's
+# content, type and mtime. Previously: `file` reported inode/symlink (filed as
+# unknown/.bin), `ln` hardlinked the symlink itself (a possibly BROKEN symlink in
+# the output) and stat read the link's own mtime/size.
+@test "symlink: link to a file outside the input is stored as a regular file" {
+    local target
+    target="$(mktemp -d)"
+    echo "outside content xyz" > "$target/outside.txt"
+    mkdir -p "$INPUT"
+    ln -s "$target/outside.txt" "$INPUT/abs_link.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    local rc=$status
+    local links files
+    links=$(find "$OUTPUT" -type l | wc -l)
+    files=$(find "$OUTPUT" -type f | wc -l)
+    rm -rf "$target"
+    [ "$rc" -eq 0 ]
+    [ "$links" -eq 0 ]
+    [ "$files" -eq 1 ]
+    [ "$(find "$OUTPUT/text" -type f 2>/dev/null | wc -l)" -eq 1 ]
+    [ "$(find "$OUTPUT/unknown" -type f 2>/dev/null | wc -l)" -eq 0 ]
+}
+
+@test "symlink: relative link inside the input never leaves a symlink or loses the content" {
+    mkdir -p "$INPUT/a" "$INPUT/b"
+    echo "hello symlink world" > "$INPUT/a/real.txt"
+    ln -s ../a/real.txt "$INPUT/b/link.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ "$(find "$OUTPUT" -type l | wc -l)" -eq 0 ]
+    [ "$(find "$OUTPUT" -type f | wc -l)" -eq 1 ]
+    local f
+    f=$(find "$OUTPUT" -type f)
+    [ "$(cat "$f")" = "hello symlink world" ]
+}
+
+@test "symlink: YYYY-MM bucket comes from the target's mtime, not the link's" {
+    local target
+    target="$(mktemp -d)"
+    echo "old data" > "$target/t.txt"
+    touch -d "2020-02-15" "$target/t.txt"
+    mkdir -p "$INPUT"
+    ln -s "$target/t.txt" "$INPUT/l.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    local rc=$status
+    local bucket=0
+    [ -d "$OUTPUT/text/2020-02" ] && bucket=1
+    rm -rf "$target"
+    [ "$rc" -eq 0 ]
+    [ "$bucket" -eq 1 ]
+}
+
+@test "symlink: link to an empty file is skipped like an empty file" {
+    local target
+    target="$(mktemp -d)"
+    : > "$target/empty.txt"
+    mkdir -p "$INPUT"
+    ln -s "$target/empty.txt" "$INPUT/empty_link.txt"
+    run "$SCRIPT" "$INPUT" "$OUTPUT"
+    local rc=$status out="$output"
+    local files
+    files=$(find "$OUTPUT" -type f 2>/dev/null | wc -l)
+    rm -rf "$target"
+    [ "$rc" -eq 0 ]
+    [ "$files" -eq 0 ]
+    [[ "$out" == *"skipped: 1"* ]]
+}
+
+# sha256sum prefixes its line with a backslash when the NAME contains a
+# backslash or newline; the old code kept that prefix as part of the hash.
+@test "hash: filename with a backslash yields a clean 64-hex output name" {
+    mkdir -p "$INPUT"
+    printf 'bs content' > "$INPUT/back\\slash.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    local name
+    name=$(find "$OUTPUT" -type f -printf '%f\n')
+    [[ "$name" =~ ^[0-9A-F]{64}\.txt$ ]]
+}
+
+@test "hash: filename with a newline yields a clean 64-hex output name" {
+    mkdir -p "$INPUT"
+    printf 'nl content' > "$INPUT/new"$'\n'"line.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    local name
+    name=$(find "$OUTPUT" -type f -printf '%f\n')
+    [[ "$name" =~ ^[0-9A-F]{64}\.txt$ ]]
+}
+
+@test "hash: same content under a backslash name and a normal name dedups to one file" {
+    mkdir -p "$INPUT"
+    printf 'same bytes' > "$INPUT/back\\slash.txt"
+    printf 'same bytes' > "$INPUT/normal.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ "$(find "$OUTPUT" -type f | wc -l)" -eq 1 ]
+}
+
+# Output dirs whose names contain glob characters must still be excluded from the
+# scan when nested in the input, and the in-directory duplicate check must work.
+@test "glob chars: output dir 'out[1]' nested in input is excluded on re-run" {
+    mkdir -p "$INPUT"
+    echo "one" > "$INPUT/1.txt"
+    echo "two two" > "$INPUT/2.txt"
+    run "$SCRIPT" -q "$INPUT" "$INPUT/out[1]"
+    [ "$status" -eq 0 ]
+    run "$SCRIPT" "$INPUT" "$INPUT/out[1]"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Processed: 2,"* ]]
+}
+
+@test "glob chars: output dir with a [a-z] range and * nested in input is excluded on re-run" {
+    mkdir -p "$INPUT"
+    echo "one" > "$INPUT/1.txt"
+    echo "two two" > "$INPUT/2.txt"
+    run "$SCRIPT" -q "$INPUT" "$INPUT/out[a-z]*"
+    [ "$status" -eq 0 ]
+    run "$SCRIPT" "$INPUT" "$INPUT/out[a-z]*"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Processed: 2,"* ]]
+}
+
+@test "glob chars: --low-memory duplicate check works when the output path contains '['" {
+    mkdir -p "$INPUT"
+    echo "dup check" > "$INPUT/a.txt"
+    run "$SCRIPT" -q --low-memory "$INPUT" "$OUTPUT/o[1]"
+    [ "$status" -eq 0 ]
+    local f
+    f=$(find "$OUTPUT" -type f)
+    [ -n "$f" ]
+    # same hash already present in the target dir under a different extension
+    mv "$f" "${f%.*}.dat"
+    run "$SCRIPT" -q --low-memory "$INPUT" "$OUTPUT/o[1]"
+    [ "$status" -eq 0 ]
+    [ "$(find "$OUTPUT" -type f | wc -l)" -eq 1 ]
+}
+
+
+# --- v1.0.0: --strict exit status (#65) ---
+
+# A failure that also works as root: the category directory is blocked by a file.
+make_failing_run_setup() {
+    mkdir -p "$INPUT" "$OUTPUT"
+    echo "will fail" > "$INPUT/a.txt"
+    : > "$OUTPUT/text"          # regular file where the 'text' directory must go
+}
+
+@test "strict: default exit status stays 0 when a file fails" {
+    make_failing_run_setup
+    run "$SCRIPT" "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"warnings: 1"* ]]
+}
+
+@test "strict: --strict exits 2 when a file fails" {
+    make_failing_run_setup
+    run "$SCRIPT" --strict "$INPUT" "$OUTPUT"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--strict"* ]]
+}
+
+@test "strict: --strict exits 0 on a clean run" {
+    mkdir -p "$INPUT"
+    echo "fine" > "$INPUT/a.txt"
+    run "$SCRIPT" --strict -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+}
+
+@test "strict: --help documents --strict and the exit statuses" {
+    run "$SCRIPT" --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"--strict"* ]]
+    [[ "$output" == *"Exit status"* ]]
+}
+
+# --- v1.0.0: cross-filesystem preflight (#67) ---
+
+@test "cross-fs: input on another filesystem warns once up front and copies" {
+    [ -d /dev/shm ] && [ -w /dev/shm ] || skip "/dev/shm not available"
+    local shm
+    shm="$(mktemp -d /dev/shm/od-test.XXXXXX)"
+    mkdir -p "$OUTPUT"
+    if [ "$(stat -c %d "$shm")" = "$(stat -c %d "$OUTPUT")" ]; then
+        rm -rf "$shm"; skip "/dev/shm and the output dir share a filesystem"
+    fi
+    echo "cross one" > "$shm/a.txt"; echo "cross two" > "$shm/b.txt"; echo "cross three" > "$shm/c.txt"
+    run "$SCRIPT" "$shm" "$OUTPUT"
+    local rc=$status out="$output"
+    rm -rf "$shm"
+    [ "$rc" -eq 0 ]
+    [ "$(grep -c "different filesystems" <<<"$out")" -eq 1 ]
+    [ "$(grep -c "hardlink failed" <<<"$out")" -eq 0 ]
+    [[ "$out" == *"copied: 3"* ]]
+    [[ "$out" == *"linked: 0"* ]]
+}
+
+@test "cross-fs: same filesystem reports linked, not copied" {
+    mkdir -p "$INPUT"
+    echo "same fs" > "$INPUT/a.txt"
+    run "$SCRIPT" "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"linked: 1"* ]]
+    [[ "$output" == *"copied: 0"* ]]
+    [[ "$output" != *"different filesystems"* ]]
+}
+
+# --- v1.0.0: append-only checkpoint, HUP trap (#68) ---
+
+# Start a long-ish run in the background and wait until it is really processing.
+start_background_run() {
+    mkdir -p "$INPUT"
+    local i
+    for i in $(seq 1 1500); do echo "unique content number $i" > "$INPUT/f$i.txt"; done
+    "$SCRIPT" "$INPUT" "$OUTPUT" > "$BATS_TMPDIR/bg-run.$$" 2>&1 &
+    BG_PID=$!
+    local n
+    for n in $(seq 1 100); do
+        [ "$(grep -c "Processing:" "$BATS_TMPDIR/bg-run.$$" 2>/dev/null)" -ge 30 ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+@test "checkpoint: SIGHUP flushes an append-only checkpoint and exits 129; --resume completes" {
+    start_background_run
+    kill -HUP "$BG_PID"
+    local rc=0
+    wait "$BG_PID" || rc=$?
+    rm -f "$BATS_TMPDIR/bg-run.$$"
+    [ "$rc" -eq 129 ]
+    [ -f "$OUTPUT/.organize-checkpoint" ]
+    [ "$(head -n 1 "$OUTPUT/.organize-checkpoint")" = $'#CHECKPOINT\tv1' ]
+    # every hash exactly once, 64 upper-case hex
+    [ "$(tail -n +2 "$OUTPUT/.organize-checkpoint" | grep -cvE '^[0-9A-F]{64}$')" -eq 0 ]
+    [ -z "$(tail -n +2 "$OUTPUT/.organize-checkpoint" | sort | uniq -d)" ]
+    run "$SCRIPT" --resume -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ ! -e "$OUTPUT/.organize-checkpoint" ]
+    [ "$(find "$OUTPUT" -type f | wc -l)" -eq 1500 ]
+}
+
+@test "checkpoint: SIGTERM exits 143 and leaves a valid checkpoint" {
+    start_background_run
+    kill -TERM "$BG_PID"
+    local rc=0
+    wait "$BG_PID" || rc=$?
+    rm -f "$BATS_TMPDIR/bg-run.$$"
+    [ "$rc" -eq 143 ]
+    [ "$(head -n 1 "$OUTPUT/.organize-checkpoint")" = $'#CHECKPOINT\tv1' ]
+}
+
+@test "checkpoint: completed run leaves no checkpoint file behind" {
+    mkdir -p "$INPUT"
+    echo "done" > "$INPUT/a.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ ! -e "$OUTPUT/.organize-checkpoint" ]
+}
+
+@test "checkpoint: bookkeeping files are not hashed into the pre-scan" {
+    mkdir -p "$INPUT" "$OUTPUT"
+    echo "payload" > "$INPUT/a.txt"
+    printf '#CHECKPOINT\tv1\n' > "$OUTPUT/.organize-checkpoint"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ "$(find "$OUTPUT" -type f -name '*.txt' | wc -l)" -eq 1 ]
+}
+
+# --- v1.0.0: misc (#66, #69) ---
+
+@test "perf: EXIF date priority still DateTimeOriginal over CreateDate (single exiftool call)" {
+    has_cmd exiftool || skip "exiftool not installed"
+    mkdir -p "$INPUT"
+    printf '\xff\xd8\xff\xd9' > "$INPUT/p.jpg"
+    exiftool -overwrite_original -DateTimeOriginal="2019:03:05 10:00:00" -CreateDate="2021:07:09 10:00:00" "$INPUT/p.jpg" >/dev/null 2>&1 || skip "exiftool could not write test tags"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ -d "$OUTPUT/images/2019-03" ]
+}
+
+@test "bash 3 style failure is a friendly message: version check precedes associative arrays" {
+    # The bash >= 4 guard must come before the first 'declare -A'.
+    local guard decl
+    guard=$(grep -n "bash 4.0 or newer" "$SCRIPT" | head -1 | cut -d: -f1)
+    decl=$(grep -n "declare -A" "$SCRIPT" | head -1 | cut -d: -f1)
+    [ -n "$guard" ] && [ -n "$decl" ] && [ "$guard" -lt "$decl" ]
 }

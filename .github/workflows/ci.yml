@@ -6,18 +6,32 @@ on:
     branches: ["main", "master"]
 
 jobs:
-  bash-tests:
+  shellcheck:
+    name: ShellCheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install bats
+      - name: ShellCheck (warning and above must be clean)
         run: |
           sudo apt-get update
-          sudo apt-get install -y bats
+          sudo apt-get install -y shellcheck
+          shellcheck --version | sed -n 2p
+          shellcheck -S warning organize_and_dedup.sh
 
-      - name: Install exiftool (optional dependency)
-        run: sudo apt-get install -y libimage-exiftool-perl
+  bash-tests:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bats and exiftool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bats libimage-exiftool-perl
 
       - name: Verify required tools
         run: |
@@ -27,22 +41,50 @@ jobs:
           echo "stat: $(stat --version | head -1)"
           echo "bats: $(bats --version)"
           which exiftool && exiftool -ver || echo "exiftool: not installed"
+          echo "uid: $(id -u)"
 
       - name: Run test data generator
         run: |
           python3 tests/generate_test_data.py /tmp/test_input --count 80 --seed 42
 
-      - name: Run script against generated data
+      - name: Run script against generated data (and verify idempotence)
         run: |
           bash organize_and_dedup.sh /tmp/test_input /tmp/test_output
-          echo "---"
-          echo "Output structure:"
-          find /tmp/test_output -type d | sort
           echo "---"
           echo "Files per category:"
           for d in /tmp/test_output/*/; do
             echo "  $(basename "$d"): $(find "$d" -type f | wc -l) files"
           done
+          echo "--- second run must find only duplicates:"
+          bash organize_and_dedup.sh --strict /tmp/test_input /tmp/test_output | tee /tmp/second.txt
+          grep -q "linked: 0, copied: 0" /tmp/second.txt
 
       - name: Run bats test suite
         run: bats tests/
+
+  macos-smoke:
+    name: macOS smoke test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GNU tools, modern bash and exiftool
+        run: |
+          brew install bash coreutils exiftool
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Smoke test (same-filesystem hardlinks, dedup, idempotence, --strict)
+        run: |
+          set -eux
+          bash --version | head -1
+          mkdir -p /tmp/in/sub
+          echo "alpha" > /tmp/in/a.txt
+          echo "alpha" > /tmp/in/sub/a-copy.txt
+          echo "beta"  > "/tmp/in/space name.txt"
+          python3 tests/generate_test_data.py /tmp/gen --count 40 --seed 42
+          cp -R /tmp/gen/. /tmp/in/
+          bash organize_and_dedup.sh --strict /tmp/in /tmp/out | tee /tmp/run1.txt
+          grep -q "Completed" /tmp/run1.txt
+          bash organize_and_dedup.sh --strict /tmp/in /tmp/out | tee /tmp/run2.txt
+          grep -q "linked: 0, copied: 0" /tmp/run2.txt
+          test "$(find /tmp/out -type f | wc -l)" -ge 3
