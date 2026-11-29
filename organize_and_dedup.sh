@@ -2,7 +2,7 @@
 
 set -uo pipefail
 
-VERSION="0.9.1"
+VERSION="0.9.2"
 
 log() {
     printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
@@ -324,10 +324,10 @@ get_year_month_from_stat() {
 
     if [[ "$STAT_IS_GNU" == "1" ]]; then
         # GNU stat: %Y = mtime epoch
-        timestamp=$("$STAT_CMD" -c "%Y" -- "$file" 2>/dev/null || true)
+        timestamp=$("$STAT_CMD" -L -c "%Y" -- "$file" 2>/dev/null || true)
     else
         # BSD stat: -f %m = mtime epoch
-        timestamp=$("$STAT_CMD" -f "%m" -- "$file" 2>/dev/null || true)
+        timestamp=$("$STAT_CMD" -L -f "%m" -- "$file" 2>/dev/null || true)
     fi
 
     if [[ -z "$timestamp" || "$timestamp" == "0" || "$timestamp" == "-1" ]]; then
@@ -342,6 +342,17 @@ get_year_month_from_stat() {
     fi
 }
 
+# Escape glob metacharacters so a literal path can be used inside a pattern
+# (find -path, compgen -G).
+glob_escape() {
+    local p="$1"
+    p="${p//\\/\\\\}"
+    p="${p//\*/\\*}"
+    p="${p//\?/\\?}"
+    p="${p//\[/\\[}"
+    printf '%s' "$p"
+}
+
 hash_file() {
     local file="$1"
     local output
@@ -350,6 +361,9 @@ hash_file() {
     else
         output=$(shasum -a 256 -- "$file" 2>/dev/null || true)
     fi
+    # sha256sum/shasum prefix the line with a backslash when the file NAME
+    # contains a backslash or newline; that is not part of the digest.
+    output="${output#\\}"
     printf '%s' "${output%% *}"
 }
 
@@ -379,7 +393,7 @@ get_extension_and_category() {
 
     # Issue #17: single call, capture both mime and desc
     local file_output
-    file_output=$(file --mime-type -b -- "$file" 2>/dev/null || true)
+    file_output=$(file -L --mime-type -b -- "$file" 2>/dev/null || true)
     mime="${file_output,,}"  # Issue #45: lowercase
 
     if [[ -z "$mime" ]]; then
@@ -491,7 +505,7 @@ get_extension_and_category() {
         # Codex review: don't default all OLE containers to .doc — disambiguate
         application/x-ole-storage|application/vnd.ms-office)
             local ole_desc
-            ole_desc=$(file -b -- "$file" 2>/dev/null || true)
+            ole_desc=$(file -L -b -- "$file" 2>/dev/null || true)
             case "$ole_desc" in
                 *MSI*Installer*) echo "msi archives"; return 0 ;;
                 *Outlook*) echo "msg email"; return 0 ;;
@@ -587,7 +601,7 @@ get_extension_and_category() {
             # Check if this is actually a tar.gz by decompressing and checking
             # file -b only shows "gzip compressed data" — need -z to look inside
             local desc
-            desc=$(file -bz -- "$file" 2>/dev/null || true)
+            desc=$(file -Lbz -- "$file" 2>/dev/null || true)
             if [[ "$desc" == *"tar archive"* ]]; then
                 echo "tar.gz archives"
             else
@@ -658,7 +672,7 @@ get_extension_and_category() {
             # file --mime-type reports octet-stream for many identifiable files
             # (minified JS, Python scripts, ELF objects, DOS COM, BIOS ROMs, etc.)
             local desc
-            desc=$(file -b -- "$file" 2>/dev/null || true)
+            desc=$(file -L -b -- "$file" 2>/dev/null || true)
             case "$desc" in
                 *JavaScript*) echo "js code"; return 0 ;;
                 *Python*script*) echo "py code"; return 0 ;;
@@ -745,9 +759,9 @@ process_file() {
     # them and count them as skipped instead of deduplicating.
     local file_size
     if [[ "$STAT_IS_GNU" == "1" ]]; then
-        file_size=$("$STAT_CMD" -c %s -- "$file" 2>/dev/null || true)
+        file_size=$("$STAT_CMD" -L -c %s -- "$file" 2>/dev/null || true)
     else
-        file_size=$("$STAT_CMD" -f %z -- "$file" 2>/dev/null || true)
+        file_size=$("$STAT_CMD" -L -f %z -- "$file" 2>/dev/null || true)
     fi
     if [[ "$file_size" == "0" ]]; then
         ((++skipped))
@@ -813,7 +827,7 @@ process_file() {
         return 0
     fi
 
-    if compgen -G "$target_dir/$hash.*" >/dev/null; then
+    if compgen -G "$(glob_escape "$target_dir")/$hash.*" >/dev/null; then
         ((++duplicates))
         if [[ "$QUIET" -eq 0 ]]; then
             log "Duplicate detected (same hash in directory): $file"
@@ -824,10 +838,10 @@ process_file() {
 
     action="Linked"
     if [[ "$HARDLINK_OK" -eq 1 ]]; then
-        if ! ln -- "$file" "$target_file"; then
+        if ! ln -L -- "$file" "$target_file"; then
             # Issue #25: warn loudly when falling back to copy
             warn "WARNING: hardlink failed for '$file' -> '$target_file', falling back to copy. File was COPIED, not hardlinked."
-            if ! cp -p -- "$file" "$target_file"; then
+            if ! cp -pL -- "$file" "$target_file"; then
                 ((++failed))
                 warn "failed to copy '$file' -> '$target_file'."
                 return 0
@@ -838,7 +852,7 @@ process_file() {
     else
         # Issue #25: when hardlinks not supported, copy with explicit loud warning
         warn "WARNING: hardlinks not supported on output filesystem — copying '$file' -> '$target_file'. File was COPIED, not hardlinked."
-        if ! cp -p -- "$file" "$target_file"; then
+        if ! cp -pL -- "$file" "$target_file"; then
             ((++failed))
             warn "failed to copy '$file' -> '$target_file'."
             return 0
@@ -897,7 +911,7 @@ find_cmd+=( -type f )
 
 # Issue #47: compare canonical paths for output exclusion
 if [[ "$OUTPUT_DIR_REAL" == "$INPUT_DIR" || "$OUTPUT_DIR_REAL" == "$INPUT_DIR"/* ]]; then
-    find_cmd+=( -not -path "$OUTPUT_DIR_REAL/*" )
+    find_cmd+=( -not -path "$(glob_escape "$OUTPUT_DIR_REAL")/*" )
 fi
 
 # --- Main loop ---

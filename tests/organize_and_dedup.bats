@@ -936,10 +936,10 @@ make_jpeg('$INPUT/a/b/deeper.jpg')
     [[ "$output" == *"Processed: 2"* ]]
 }
 
-@test "version is now 0.9.1" {
+@test "version is now 0.9.2" {
     run "$SCRIPT" --version
     [ "$status" -eq 0 ]
-    [[ "$output" == *"0.9.1"* ]]
+    [[ "$output" == *"0.9.2"* ]]
 }
 
 @test "unknown option exits with error" {
@@ -1270,4 +1270,145 @@ with open('$INPUT/test.o', 'wb') as f:
     mime=$(file --mime-type -b "$INPUT/photo.dat" 2>/dev/null)
     echo "MIME: $mime" >&3
     [ "$(find "$OUTPUT/images" -type f -name '*.psd' 2>/dev/null | wc -l)" -ge 1 ]
+}
+
+
+# --- v0.9.2 regressions: symlinked inputs, odd filenames, glob characters in paths ---
+
+# Symlinked input files must be stored as regular files with the TARGET's
+# content, type and mtime. Previously: `file` reported inode/symlink (filed as
+# unknown/.bin), `ln` hardlinked the symlink itself (a possibly BROKEN symlink in
+# the output) and stat read the link's own mtime/size.
+@test "symlink: link to a file outside the input is stored as a regular file" {
+    local target
+    target="$(mktemp -d)"
+    echo "outside content xyz" > "$target/outside.txt"
+    mkdir -p "$INPUT"
+    ln -s "$target/outside.txt" "$INPUT/abs_link.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    local rc=$status
+    local links files
+    links=$(find "$OUTPUT" -type l | wc -l)
+    files=$(find "$OUTPUT" -type f | wc -l)
+    rm -rf "$target"
+    [ "$rc" -eq 0 ]
+    [ "$links" -eq 0 ]
+    [ "$files" -eq 1 ]
+    [ "$(find "$OUTPUT/text" -type f 2>/dev/null | wc -l)" -eq 1 ]
+    [ "$(find "$OUTPUT/unknown" -type f 2>/dev/null | wc -l)" -eq 0 ]
+}
+
+@test "symlink: relative link inside the input never leaves a symlink or loses the content" {
+    mkdir -p "$INPUT/a" "$INPUT/b"
+    echo "hello symlink world" > "$INPUT/a/real.txt"
+    ln -s ../a/real.txt "$INPUT/b/link.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ "$(find "$OUTPUT" -type l | wc -l)" -eq 0 ]
+    [ "$(find "$OUTPUT" -type f | wc -l)" -eq 1 ]
+    local f
+    f=$(find "$OUTPUT" -type f)
+    [ "$(cat "$f")" = "hello symlink world" ]
+}
+
+@test "symlink: YYYY-MM bucket comes from the target's mtime, not the link's" {
+    local target
+    target="$(mktemp -d)"
+    echo "old data" > "$target/t.txt"
+    touch -d "2020-02-15" "$target/t.txt"
+    mkdir -p "$INPUT"
+    ln -s "$target/t.txt" "$INPUT/l.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    local rc=$status
+    local bucket=0
+    [ -d "$OUTPUT/text/2020-02" ] && bucket=1
+    rm -rf "$target"
+    [ "$rc" -eq 0 ]
+    [ "$bucket" -eq 1 ]
+}
+
+@test "symlink: link to an empty file is skipped like an empty file" {
+    local target
+    target="$(mktemp -d)"
+    : > "$target/empty.txt"
+    mkdir -p "$INPUT"
+    ln -s "$target/empty.txt" "$INPUT/empty_link.txt"
+    run "$SCRIPT" "$INPUT" "$OUTPUT"
+    local rc=$status out="$output"
+    local files
+    files=$(find "$OUTPUT" -type f 2>/dev/null | wc -l)
+    rm -rf "$target"
+    [ "$rc" -eq 0 ]
+    [ "$files" -eq 0 ]
+    [[ "$out" == *"skipped: 1"* ]]
+}
+
+# sha256sum prefixes its line with a backslash when the NAME contains a
+# backslash or newline; the old code kept that prefix as part of the hash.
+@test "hash: filename with a backslash yields a clean 64-hex output name" {
+    mkdir -p "$INPUT"
+    printf 'bs content' > "$INPUT/back\\slash.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    local name
+    name=$(find "$OUTPUT" -type f -printf '%f\n')
+    [[ "$name" =~ ^[0-9A-F]{64}\.txt$ ]]
+}
+
+@test "hash: filename with a newline yields a clean 64-hex output name" {
+    mkdir -p "$INPUT"
+    printf 'nl content' > "$INPUT/new"$'\n'"line.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    local name
+    name=$(find "$OUTPUT" -type f -printf '%f\n')
+    [[ "$name" =~ ^[0-9A-F]{64}\.txt$ ]]
+}
+
+@test "hash: same content under a backslash name and a normal name dedups to one file" {
+    mkdir -p "$INPUT"
+    printf 'same bytes' > "$INPUT/back\\slash.txt"
+    printf 'same bytes' > "$INPUT/normal.txt"
+    run "$SCRIPT" -q "$INPUT" "$OUTPUT"
+    [ "$status" -eq 0 ]
+    [ "$(find "$OUTPUT" -type f | wc -l)" -eq 1 ]
+}
+
+# Output dirs whose names contain glob characters must still be excluded from the
+# scan when nested in the input, and the in-directory duplicate check must work.
+@test "glob chars: output dir 'out[1]' nested in input is excluded on re-run" {
+    mkdir -p "$INPUT"
+    echo "one" > "$INPUT/1.txt"
+    echo "two two" > "$INPUT/2.txt"
+    run "$SCRIPT" -q "$INPUT" "$INPUT/out[1]"
+    [ "$status" -eq 0 ]
+    run "$SCRIPT" "$INPUT" "$INPUT/out[1]"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Processed: 2,"* ]]
+}
+
+@test "glob chars: output dir with a [a-z] range and * nested in input is excluded on re-run" {
+    mkdir -p "$INPUT"
+    echo "one" > "$INPUT/1.txt"
+    echo "two two" > "$INPUT/2.txt"
+    run "$SCRIPT" -q "$INPUT" "$INPUT/out[a-z]*"
+    [ "$status" -eq 0 ]
+    run "$SCRIPT" "$INPUT" "$INPUT/out[a-z]*"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Processed: 2,"* ]]
+}
+
+@test "glob chars: --low-memory duplicate check works when the output path contains '['" {
+    mkdir -p "$INPUT"
+    echo "dup check" > "$INPUT/a.txt"
+    run "$SCRIPT" -q --low-memory "$INPUT" "$OUTPUT/o[1]"
+    [ "$status" -eq 0 ]
+    local f
+    f=$(find "$OUTPUT" -type f)
+    [ -n "$f" ]
+    # same hash already present in the target dir under a different extension
+    mv "$f" "${f%.*}.dat"
+    run "$SCRIPT" -q --low-memory "$INPUT" "$OUTPUT/o[1]"
+    [ "$status" -eq 0 ]
+    [ "$(find "$OUTPUT" -type f | wc -l)" -eq 1 ]
 }

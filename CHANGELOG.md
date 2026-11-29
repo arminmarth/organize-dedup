@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] — 2026-11-30
+
+### Summary
+
+Bug-fix release from a full code review: symlinked inputs, filenames with backslashes or newlines, and output
+directories containing glob characters. No new options; no change to output layout or exit codes.
+
+### Fixed
+
+- **Symlinked input files** were hardlinked as symlinks (a relative link became a broken symlink in the output and
+  the real file was then skipped as a duplicate), classified as `unknown/.bin` because `file` does not follow links,
+  and bucketed/empty-checked using the link's own mtime/size. All type, size, mtime, link and copy operations now
+  dereference (`file -L`, `stat -L`, `ln -L`, `cp -pL`), matching the documented "follows symlinks".
+- **Filenames containing a backslash or newline** produced an output name `\<HASH>.ext` and defeated dedup:
+  `sha256sum`/`shasum` prefix their output line with `\` for such names. The prefix is now stripped.
+- **Output directories containing glob characters** (`[`, `*`, `?`, `\`) were not excluded from the scan when
+  nested inside the input (outputs were re-processed on every run), and the same-directory duplicate check
+  (`compgen -G`) failed to match. Paths are now glob-escaped before being used as patterns.
+
+### Tests
+
+- 10 new regression tests (symlink x4, hash x3, glob chars x3); suite is now 98 tests.
+
 ## [0.9.1] — 2026-06-26
 
 ### Summary
